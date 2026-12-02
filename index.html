@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="az">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>VR Piano</title>
+<style>
+:root{--bg:#0b0d14;--fg:#f2f4fa;--muted:#9aa3b8;--acc:#5ee6c8;--acc2:#ff5c8a;}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden;touch-action:manipulation}
+canvas#cv{position:fixed;inset:0;width:100%;height:100%;display:block}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:rgba(11,13,20,.94);padding:20px;text-align:center;z-index:5}
+#start h1{margin:0;font-size:28px;letter-spacing:.02em}
+#start p{margin:0;max-width:34em;color:var(--muted);line-height:1.5;font-size:15px}
+.row{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+button{font:inherit;color:var(--fg);background:#1b2030;border:1px solid #2c3450;border-radius:10px;padding:12px 18px;cursor:pointer}
+button.primary{background:var(--acc);color:#06241d;border-color:var(--acc);font-weight:700}
+button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+#status{min-height:1.4em;color:var(--acc);font-size:14px}
+#status.err{color:var(--acc2)}
+#hud{position:fixed;top:max(8px,env(safe-area-inset-top,0px));left:max(8px,env(safe-area-inset-left,0px));display:flex;gap:6px;flex-wrap:wrap;z-index:3;max-width:96vw}
+#hud button{padding:8px 12px;font-size:13px;background:rgba(11,13,20,.7)}
+#hud[hidden]{display:none}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+
+<div id="hud" hidden>
+  <button id="bVr">VR rejimi</button>
+  <button id="bUp">Piano ↑</button>
+  <button id="bDown">Piano ↓</button>
+  <button id="bWide">Genişlət</button>
+  <button id="bNarrow">Daralt</button>
+  <button id="bSensDn">Həssaslıq −</button>
+  <button id="bSensUp">Həssaslıq +</button>
+</div>
+
+<div id="start">
+  <h1>VR Piano</h1>
+  <p>Telefonu üfüqi tutun, əllərinizi kameranın qarşısına gətirin. Stolunuz ekranda piano kimi görünəcək. Barmağınızla stola vurduğunuz kimi basın, not çalacaq. Barmağı qaldıranda səs səngiyir.</p>
+  <div class="row">
+    <button class="primary" id="goNormal">Adi rejim</button>
+    <button id="goVr">VR rejimi (gözlük)</button>
+  </div>
+  <div id="status" role="status"></div>
+  <p style="font-size:13px">İlk açılışda əl izləmə modeli (təxminən 8 MB) yüklənir, internet lazımdır. Kamera yalnız https ünvanında işləyir.</p>
+</div>
+
+<script type="module">
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const statusEl = document.getElementById('status'), startEl = document.getElementById('start'), hud = document.getElementById('hud');
+const $ = s => document.querySelector(s);
+
+const video = document.createElement('video');
+video.setAttribute('playsinline', '');
+video.muted = true;
+
+const TIPS = [4, 8, 12, 16, 20];
+const WHITE = [0, 2, 4, 5, 7, 9, 11, 12];
+const NAMES = ['Do', 'Re', 'Mi', 'Fa', 'Sol', 'La', 'Si', 'Do'];
+const BLACK = [[1, 0], [3, 1], [6, 3], [8, 4], [10, 5]];
+const NOTE_OF = [...WHITE, ...BLACK.map(b => b[0])];
+const BLACK_V = 0.62;
+
+let kb = { y: 0.40, h: 0.42, w: 0.92 };
+let sens = 1;
+try {
+  const s = JSON.parse(localStorage.getItem('vrpiano2') || 'null');
+  if (s) { kb.y = s.y || kb.y; kb.w = s.w || kb.w; sens = s.sens || 1; }
+} catch (e) {}
+function save() { try { localStorage.setItem('vrpiano2', JSON.stringify({ y: kb.y, w: kb.w, sens })); } catch (e) {} }
+
+let W = 0, H = 0, DPR = 1;
+let vr = false, running = false, mirror = false, landmarker = null, lastT = -1, lastProc = 0;
+let handsPts = [], hasHands = false, G = null;
+const tips = new Map(), palmPrev = new Map();
+const lit = new Array(13).fill(0);
+const particles = [];
+const bokeh = Array.from({ length: 14 }, () => ({ x: Math.random(), y: Math.random(), r: 10 + Math.random() * 28, s: 0.00005 + Math.random() * 0.0001, h: 150 + Math.random() * 190 }));
+
+const hl = document.createElement('canvas'), hctx = hl.getContext('2d');
+const sl = document.createElement('canvas'), sctx = sl.getContext('2d');
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ---------- Səs ---------- */
+let ac = null, master = null;
+function audio() {
+  if (!ac) {
+    ac = new (window.AudioContext || window.webkitAudioContext)();
+    master = ac.createGain(); master.gain.value = 0.8;
+    master.connect(ac.destination);
+  }
+  if (ac.state === 'suspended') ac.resume();
+  return ac;
+}
+function playNote(semi) {
+  const a = audio();
+  const f = 261.63 * Math.pow(2, semi / 12);
+  const t = a.currentTime;
+  const env = a.createGain();
+  env.gain.setValueAtTime(0.0001, t);
+  env.gain.linearRampToValueAtTime(0.5, t + 0.008);
+  env.gain.exponentialRampToValueAtTime(0.14, t + 0.7);
+  const rel = a.createGain();
+  env.connect(rel); rel.connect(master);
+  const o1 = a.createOscillator(); o1.type = 'triangle'; o1.frequency.value = f;
+  const o2 = a.createOscillator(); o2.type = 'sine'; o2.frequency.value = f * 2;
+  const g2 = a.createGain(); g2.gain.value = 0.25;
+  o1.connect(env); o2.connect(g2); g2.connect(env);
+  o1.start(t); o2.start(t);
+  return {
+    stop() {
+      const n = a.currentTime;
+      rel.gain.setTargetAtTime(0, n, 0.09);
+      o1.stop(n + 0.6); o2.stop(n + 0.6);
+    }
+  };
+}
+
+/* ---------- Perspektivli piano həndəsəsi ---------- */
+function geom(sw, sh) {
+  const wb = kb.w * sw;
+  return { cx: sw / 2, y0: kb.y * sh, h: kb.h * sh, wb, wt: wb * 0.7 };
+}
+function P(g, u, v) {
+  const w = g.wt + (g.wb - g.wt) * v;
+  return { x: g.cx + (u - 0.5) * w, y: g.y0 + v * g.h };
+}
+function hit(g, x, y) {
+  const v = (y - g.y0) / g.h;
+  if (v < 0 || v > 1) return -1;
+  const w = g.wt + (g.wb - g.wt) * v;
+  const u = (x - g.cx) / w + 0.5;
+  if (u < 0 || u > 1) return -1;
+  if (v <= BLACK_V) {
+    for (let b = 0; b < BLACK.length; b++) if (Math.abs(u - (BLACK[b][1] + 1) / 8) <= 0.3 / 8) return 8 + b;
+  }
+  return Math.min(7, Math.floor(u * 8));
+}
+function keyCenter(g, k) {
+  return k < 8 ? P(g, (k + 0.5) / 8, 0.55) : P(g, (BLACK[k - 8][1] + 1) / 8, 0.3);
+}
+
+/* ---------- Əl izləmə və vurma aşkarı ---------- */
+function sceneSize() { return { sw: vr ? W / 2 : W, sh: H }; }
+function cover(sw, sh) {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const scale = Math.max(sw / vw, sh / vh);
+  return { vw, vh, scale, ox: (sw - vw * scale) / 2, oy: (sh - vh * scale) / 2 };
+}
+function mapLm(lm, c) {
+  const nx = mirror ? 1 - lm.x : lm.x;
+  return { x: nx * c.vw * c.scale + c.ox, y: lm.y * c.vh * c.scale + c.oy };
+}
+function drawVideo(c2, c) {
+  if (mirror) {
+    c2.save(); c2.translate(c.ox + c.vw * c.scale, c.oy); c2.scale(-1, 1);
+    c2.drawImage(video, 0, 0, c.vw * c.scale, c.vh * c.scale); c2.restore();
+  } else {
+    c2.drawImage(video, c.ox, c.oy, c.vw * c.scale, c.vh * c.scale);
+  }
+}
+function spawn(k) {
+  const p = keyCenter(G, k);
+  const hue = 150 + NOTE_OF[k] * 14;
+  for (let i = 0; i < 7; i++) {
+    particles.push({ x: p.x + (Math.random() - 0.5) * 30, y: p.y, vx: (Math.random() - 0.5) * 1.4, vy: -1 - Math.random() * 2, l: 50 + Math.random() * 30, m: 80, h: hue, n: Math.random() < 0.3 });
+  }
+}
+function press(k, st, now) {
+  st.voice = playNote(NOTE_OF[k]);
+  st.down = true; st.t = now; lit[k]++;
+  spawn(k);
+  if (navigator.vibrate) navigator.vibrate(8);
+}
+function release(st) {
+  if (st.down) {
+    if (st.voice) st.voice.stop();
+    if (st.k >= 0) lit[st.k] = Math.max(0, lit[st.k] - 1);
+  }
+  st.down = false; st.voice = null;
+}
+function trace(c2, pts, hs) {
+  c2.lineCap = 'round'; c2.lineJoin = 'round';
+  c2.lineWidth = hs * 0.14;
+  c2.beginPath();
+  [0, 1, 5, 9, 13, 17].forEach((i, j) => j ? c2.lineTo(pts[i].x, pts[i].y) : c2.moveTo(pts[i].x, pts[i].y));
+  c2.closePath(); c2.fill(); c2.stroke();
+  const chains = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]];
+  const ws = [0.27, 0.22, 0.23, 0.21, 0.18];
+  chains.forEach((ch, ci) => {
+    c2.lineWidth = hs * ws[ci];
+    c2.beginPath();
+    ch.forEach((i, j) => j ? c2.lineTo(pts[i].x, pts[i].y) : c2.moveTo(pts[i].x, pts[i].y));
+    c2.stroke();
+  });
+  const dx = (pts[0].x - pts[9].x) / hs, dy = (pts[0].y - pts[9].y) / hs;
+  c2.lineWidth = hs * 0.34;
+  c2.beginPath(); c2.moveTo(pts[0].x, pts[0].y); c2.lineTo(pts[0].x + dx * hs * 1.4, pts[0].y + dy * hs * 1.4); c2.stroke();
+}
+function buildHandLayers(sw, sh, c, hsList) {
+  const s = Math.min(DPR, 1.5);
+  const w = Math.round(sw * s), h = Math.round(sh * s);
+  [hl, sl].forEach(cn => { if (cn.width !== w || cn.height !== h) { cn.width = w; cn.height = h; } });
+  hctx.setTransform(1, 0, 0, 1, 0, 0); hctx.clearRect(0, 0, w, h);
+  sctx.setTransform(1, 0, 0, 1, 0, 0); sctx.clearRect(0, 0, w, h);
+  hasHands = handsPts.length > 0;
+  if (!hasHands) return;
+  hctx.setTransform(s, 0, 0, s, 0, 0); sctx.setTransform(s, 0, 0, s, 0, 0);
+  hctx.globalCompositeOperation = 'source-over';
+  hctx.fillStyle = hctx.strokeStyle = '#fff';
+  sctx.fillStyle = sctx.strokeStyle = '#000';
+  handsPts.forEach((pts, i) => { trace(hctx, pts, hsList[i]); trace(sctx, pts, hsList[i]); });
+  hctx.globalCompositeOperation = 'source-in';
+  drawVideo(hctx, c);
+  hctx.globalCompositeOperation = 'source-over';
+}
+function process(res) {
+  const { sw, sh } = sceneSize();
+  const c = cover(sw, sh);
+  G = geom(sw, sh);
+  const now = performance.now();
+  const dt = Math.min(2, Math.max(0.5, (now - lastProc) / 33.3));
+  lastProc = now;
+  const seen = new Set();
+  const hsList = [];
+  handsPts = (res.landmarks || []).map((h, hi) => {
+    const pts = h.map(l => mapLm(l, c));
+    const hs = Math.max(24, Math.hypot(pts[0].x - pts[9].x, pts[0].y - pts[9].y));
+    hsList.push(hs);
+    let palm = 0; [0, 5, 9, 13, 17].forEach(i => palm += pts[i].y); palm /= 5;
+    const pp = palmPrev.has(hi) ? palmPrev.get(hi) : palm;
+    const palmVy = (palm - pp) / hs / dt;
+    palmPrev.set(hi, palm);
+    TIPS.forEach((t, ti) => {
+      const id = hi * 5 + ti; seen.add(id);
+      const p = pts[t];
+      let st = tips.get(id);
+      if (!st) { st = { x: p.x, y: p.y, k: -1, down: false, voice: null, t: 0 }; tips.set(id, st); }
+      const k = hit(G, p.x, p.y);
+      const vy = (p.y - st.y) / hs / dt;
+      const rel = vy - palmVy;
+      if (k !== st.k) { release(st); st.k = k; }
+      if (k >= 0 && !st.down && now - st.t > 140 && (rel > 0.03 / sens || vy > 0.065 / sens)) press(k, st, now);
+      else if (st.down && ((rel < -0.02 && now - st.t > 90) || now - st.t > 2500)) release(st);
+      st.x = p.x; st.y = p.y;
+    });
+    return pts;
+  });
+  for (const [id, st] of tips) if (!seen.has(id)) { release(st); tips.delete(id); }
+  for (const hi of [...palmPrev.keys()]) if (hi >= handsPts.length) palmPrev.delete(hi);
+  buildHandLayers(sw, sh, c, hsList);
+}
+
+/* ---------- Çəkmə ---------- */
+function quad(a, b, c, d) {
+  ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y); ctx.lineTo(d.x, d.y); ctx.closePath();
+}
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy; p.vy -= 0.02; p.l--;
+    if (p.l <= 0) particles.splice(i, 1);
+  }
+  if (particles.length > 160) particles.splice(0, particles.length - 160);
+}
+function drawScene(x0, sw, sh, time) {
+  const g = geom(sw, sh);
+  ctx.save();
+  ctx.beginPath(); ctx.rect(x0, 0, sw, sh); ctx.clip();
+  ctx.translate(x0, 0);
+  ctx.fillStyle = '#0b0d14'; ctx.fillRect(0, 0, sw, sh);
+  if (video.readyState >= 2) drawVideo(ctx, cover(sw, sh));
+
+  // rəng tonu
+  let gr = ctx.createLinearGradient(0, 0, 0, sh);
+  gr.addColorStop(0, 'rgba(40,30,110,.34)'); gr.addColorStop(1, 'rgba(8,14,40,.16)');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, sw, sh);
+
+  // proyektor işığı və bokeh
+  ctx.globalCompositeOperation = 'lighter';
+  const sp = P(g, 0.5, 0.3);
+  gr = ctx.createRadialGradient(sp.x, sp.y, 0, sp.x, sp.y, sw * 0.55);
+  gr.addColorStop(0, 'rgba(94,230,200,.20)'); gr.addColorStop(1, 'rgba(94,230,200,0)');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, sw, sh);
+  bokeh.forEach(b => {
+    const y = ((b.y - time * b.s) % 1 + 1) % 1;
+    ctx.fillStyle = 'hsla(' + b.h + ',80%,65%,.07)';
+    ctx.beginPath(); ctx.arc(b.x * sw, y * sh * 0.62, b.r * sh / 400, 0, 7); ctx.fill();
+  });
+  ctx.globalCompositeOperation = 'source-over';
+
+  // piano gövdəsi
+  const ch = ctx.createLinearGradient(0, g.y0, 0, g.y0 + g.h);
+  ch.addColorStop(0, '#0c0d14'); ch.addColorStop(1, '#1c2030');
+  ctx.fillStyle = ch;
+  quad(P(g, -0.05, -0.17), P(g, 0, -0.17), P(g, 0, 1.04), P(g, -0.05, 1.04)); ctx.fill();
+  quad(P(g, 1, -0.17), P(g, 1.05, -0.17), P(g, 1.05, 1.04), P(g, 1, 1.04)); ctx.fill();
+  const bb = ctx.createLinearGradient(0, g.y0 - g.h * 0.17, 0, g.y0);
+  bb.addColorStop(0, '#4a5276'); bb.addColorStop(0.5, '#171a28'); bb.addColorStop(1, '#0a0b12');
+  ctx.fillStyle = bb;
+  quad(P(g, -0.05, -0.17), P(g, 1.05, -0.17), P(g, 1.05, -0.005), P(g, -0.05, -0.005)); ctx.fill();
+  const lg = P(g, 0.5, -0.085);
+  ctx.fillStyle = 'rgba(217,184,106,.85)';
+  ctx.font = '600 ' + Math.max(10, Math.round(sh * 0.026)) + 'px system-ui,sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('VR  GRAND  PIANO', lg.x, lg.y);
+  ctx.strokeStyle = 'rgba(217,184,106,.7)'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); const l1 = P(g, -0.05, -0.008), l2 = P(g, 1.05, -0.008); ctx.moveTo(l1.x, l1.y); ctx.lineTo(l2.x, l2.y); ctx.stroke();
+
+  // ağ dillər
+  const wg = ctx.createLinearGradient(0, g.y0, 0, g.y0 + g.h);
+  wg.addColorStop(0, 'rgba(205,210,225,.93)'); wg.addColorStop(1, 'rgba(255,255,255,.95)');
+  const wgOn = ctx.createLinearGradient(0, g.y0, 0, g.y0 + g.h);
+  wgOn.addColorStop(0, 'rgba(94,230,200,.95)'); wgOn.addColorStop(1, 'rgba(190,250,238,.97)');
+  for (let i = 0; i < 8; i++) {
+    quad(P(g, i / 8, 0), P(g, (i + 1) / 8, 0), P(g, (i + 1) / 8, 1), P(g, i / 8, 1));
+    ctx.fillStyle = lit[i] > 0 ? wgOn : wg; ctx.fill();
+    ctx.strokeStyle = 'rgba(20,22,35,.6)'; ctx.lineWidth = 1.5; ctx.stroke();
+    const lp = P(g, (i + 0.5) / 8, 0.92);
+    ctx.fillStyle = 'rgba(30,34,52,.65)';
+    ctx.font = '600 ' + Math.max(9, Math.round(sh * 0.028)) + 'px system-ui,sans-serif';
+    ctx.fillText(NAMES[i], lp.x, lp.y);
+  }
+  // qara dillər
+  BLACK.forEach(([s, i], b) => {
+    const uc = (i + 1) / 8, hw = 0.3 / 8, on = lit[8 + b] > 0;
+    const a = P(g, uc - hw, 0), bq = P(g, uc + hw, 0), c = P(g, uc + hw, BLACK_V), d = P(g, uc - hw, BLACK_V);
+    const bg = ctx.createLinearGradient(0, a.y, 0, c.y);
+    if (on) { bg.addColorStop(0, '#ff7aa3'); bg.addColorStop(1, '#d93a6a'); }
+    else { bg.addColorStop(0, '#2c3044'); bg.addColorStop(1, '#07080d'); }
+    quad(a, bq, c, d); ctx.fillStyle = bg; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,.2)'; ctx.lineWidth = 1; ctx.stroke();
+  });
+  // ön kənar
+  ctx.fillStyle = '#0a0b12';
+  quad(P(g, -0.05, 1.0), P(g, 1.05, 1.0), P(g, 1.05, 1.045), P(g, -0.05, 1.045)); ctx.fill();
+
+  // hissəciklər
+  ctx.globalCompositeOperation = 'lighter';
+  particles.forEach(p => {
+    const al = Math.max(0, p.l / p.m);
+    ctx.fillStyle = 'hsla(' + p.h + ',90%,70%,' + (al * 0.8) + ')';
+    if (p.n) {
+      ctx.font = Math.round(sh * 0.05) + 'px system-ui,sans-serif';
+      ctx.fillText('♪', p.x, p.y);
+    } else {
+      ctx.beginPath(); ctx.arc(p.x, p.y, sh * 0.006 + al * sh * 0.006, 0, 7); ctx.fill();
+    }
+  });
+  ctx.globalCompositeOperation = 'source-over';
+
+  // əl: kölgə və real əl görüntüsü klaviatura üstündə
+  if (hasHands) {
+    ctx.globalAlpha = 0.3;
+    ctx.drawImage(sl, sw * 0.008, sh * 0.02, sw, sh);
+    ctx.globalAlpha = 1;
+    ctx.drawImage(hl, 0, 0, sw, sh);
+  }
+  // basılan barmaq işığı
+  ctx.globalCompositeOperation = 'lighter';
+  for (const st of tips.values()) {
+    if (!st.down) continue;
+    const rg = ctx.createRadialGradient(st.x, st.y, 0, st.x, st.y, sh * 0.06);
+    rg.addColorStop(0, 'rgba(94,230,200,.7)'); rg.addColorStop(1, 'rgba(94,230,200,0)');
+    ctx.fillStyle = rg; ctx.beginPath(); ctx.arc(st.x, st.y, sh * 0.06, 0, 7); ctx.fill();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+
+  // vinyetka
+  const vg = ctx.createRadialGradient(sw / 2, sh * 0.55, sh * 0.3, sw / 2, sh * 0.55, Math.max(sw, sh) * 0.78);
+  vg.addColorStop(0, 'rgba(5,6,14,0)'); vg.addColorStop(1, 'rgba(5,6,14,.7)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, sw, sh);
+  ctx.restore();
+}
+function draw(time) {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  if (vr) {
+    drawScene(0, W / 2, H, time); drawScene(W / 2, W / 2, H, time);
+    ctx.fillStyle = '#000'; ctx.fillRect(W / 2 - 1, 0, 2, H);
+  } else {
+    drawScene(0, W, H, time);
+  }
+}
+function loop(time) {
+  if (running && landmarker && video.readyState >= 2 && video.currentTime !== lastT) {
+    lastT = video.currentTime;
+    try { process(landmarker.detectForVideo(video, performance.now())); } catch (e) {}
+  }
+  updateParticles();
+  draw(time);
+  requestAnimationFrame(loop);
+}
+
+/* ---------- Başlatma ---------- */
+function say(t, err) { statusEl.textContent = t; statusEl.className = err ? 'err' : ''; }
+function setVr(on) {
+  vr = on; hud.hidden = on || !running;
+  if (on) {
+    try { document.documentElement.requestFullscreen && document.documentElement.requestFullscreen(); } catch (e) {}
+    try { screen.orientation && screen.orientation.lock && screen.orientation.lock('landscape').catch(() => {}); } catch (e) {}
+  }
+}
+
+async function start(wantVr) {
+  say('Səs işə salınır…');
+  audio();
+  say('Kamera icazəsi gözlənilir…');
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false
+    });
+  } catch (e) {
+    say('Kamera açılmadı. Səhifə https ilə açılıb və kamera icazəsi verilib?', true); return;
+  }
+  video.srcObject = stream;
+  try { await video.play(); } catch (e) {}
+  const s = stream.getVideoTracks()[0].getSettings();
+  mirror = s.facingMode ? s.facingMode === 'user' : !/Android|iPhone|iPad/i.test(navigator.userAgent);
+
+  say('Əl izləmə modeli yüklənir…');
+  try {
+    const V = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const mod = await import(V + '/vision_bundle.mjs');
+    const fileset = await mod.FilesetResolver.forVisionTasks(V + '/wasm');
+    const model = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+    const make = delegate => mod.HandLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: model, delegate },
+      runningMode: 'VIDEO', numHands: 2
+    });
+    try { landmarker = await make('GPU'); } catch (e) { landmarker = await make('CPU'); }
+  } catch (e) {
+    say('Model yüklənmədi. İnternet bağlantısını yoxlayın.', true); return;
+  }
+  running = true;
+  startEl.hidden = true;
+  setVr(wantVr);
+  hud.hidden = wantVr;
+  try { if (navigator.wakeLock) navigator.wakeLock.request('screen').catch(() => {}); } catch (e) {}
+}
+
+$('#goNormal').addEventListener('click', () => start(false));
+$('#goVr').addEventListener('click', () => start(true));
+$('#bVr').addEventListener('click', () => setVr(true));
+$('#bUp').addEventListener('click', () => { kb.y = Math.max(0.2, kb.y - 0.04); save(); });
+$('#bDown').addEventListener('click', () => { kb.y = Math.min(0.56, kb.y + 0.04); save(); });
+$('#bWide').addEventListener('click', () => { kb.w = Math.min(1, kb.w + 0.06); save(); });
+$('#bNarrow').addEventListener('click', () => { kb.w = Math.max(0.5, kb.w - 0.06); save(); });
+$('#bSensUp').addEventListener('click', () => { sens = Math.min(2, sens + 0.25); save(); });
+$('#bSensDn').addEventListener('click', () => { sens = Math.max(0.5, sens - 0.25); save(); });
+
+let lastTap = 0;
+cv.addEventListener('pointerdown', () => {
+  const now = Date.now();
+  if (vr && now - lastTap < 350) { setVr(false); try { document.exitFullscreen && document.exitFullscreen(); } catch (e) {} }
+  lastTap = now;
+});
+
+G = geom(W, H);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
